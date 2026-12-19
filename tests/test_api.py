@@ -41,7 +41,7 @@ def client(monkeypatch):
     monkeypatch.setattr(main, "_hits", defaultdict(deque))
     monkeypatch.setattr(main, "_day_hits", {})
 
-    async def fake_check(urls):
+    async def fake_check(urls, max_seconds=20):
         return canned(urls)
 
     monkeypatch.setattr(main, "check_job_listings", fake_check)
@@ -71,6 +71,35 @@ def test_check_listings_returns_the_full_response(client):
     assert body["cache_ttl_hint_seconds"] == 21600
     assert body["results"][0]["untrusted_text"] is True
     assert body["results"][0]["evidence"]["reason"] == "fake_reason"
+
+
+def test_max_seconds_is_validated_and_passed_to_the_service(client, monkeypatch):
+    from pydantic import ValidationError
+
+    from app.models import CheckRequest
+
+    assert CheckRequest(urls=["https://example.com/jobs/1"]).max_seconds == 20
+    assert CheckRequest(
+        urls=["https://example.com/jobs/1"], max_seconds=60
+    ).max_seconds == 60
+    with pytest.raises(ValidationError):
+        CheckRequest(urls=["https://example.com/jobs/1"], max_seconds=61)
+
+    seen = {}
+
+    async def recording_check(urls, max_seconds=20):
+        seen["urls"] = urls
+        seen["max_seconds"] = max_seconds
+        return canned(urls)
+
+    monkeypatch.setattr(main, "check_job_listings", recording_check)
+    response = client.post(
+        "/v1/check-listings",
+        json={"urls": ["https://example.com/jobs/1"], "max_seconds": 7},
+    )
+    assert response.status_code == 200
+    assert seen["max_seconds"] == 7
+    assert "max_seconds" in client.get("/openapi.json").json()["components"]["schemas"]["CheckRequest"]["properties"]
 
 
 def test_batch_cap_returns_machine_readable_error(client):
