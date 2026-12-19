@@ -36,6 +36,7 @@ def test_every_status_has_a_confidence_and_is_serialisable():
             "date_posted",
             "age_days",
             "reason",
+            "job_metadata",
         }
         results.append(result)
 
