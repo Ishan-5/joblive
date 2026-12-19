@@ -1,0 +1,294 @@
+"""Generic, deterministic page checks for any job URL.
+
+Page text is untrusted data. It is scanned only for fixed closed/job signals;
+instructions inside it are never followed. At most one short verbatim matched
+phrase is returned, and never anything longer than 200 characters.
+"""
+from __future__ import annotations
+
+import html
+import json
+import re
+from datetime import datetime, timezone
+from html.parser import HTMLParser
+from urllib.parse import urlsplit
+
+from . import net, robots, timeutil
+from .models import ListingResult
+from .results import make_result
+
+CLOSED_PATTERNS = (
+    re.compile(r"no\s+longer\s+accepting\s+applications", re.I),
+    re.compile(r"position\s+has\s+been\s+filled", re.I),
+    re.compile(r"job\s+not\s+found", re.I),
+    re.compile(r"this\s+job\s+has\s+expired", re.I),
+    re.compile(r"this\s+position\s+is\s+closed", re.I),
+    re.compile(r"posting\s+is\s+no\s+longer\s+available", re.I),
+)
+CAPTCHA_MARKERS = (
+    "captcha",
+    "recaptcha",
+    "hcaptcha",
+    "cf-challenge",
+    "are you a robot",
+    "verify you are human",
+)
+JS_MARKERS = ("enable javascript", "javascript is required", "requires javascript")
+LOGIN_MARKERS = (
+    "sign in to continue",
+    "log in to view",
+    "please sign in",
+    "login to view",
+    "member access only",
+)
+JOB_SIGNALS = (
+    "apply",
+    "apply now",
+    "job description",
+    "responsibilities",
+    "qualifications",
+    "requirements",
+    "full-time",
+    "part-time",
+    "employment",
+    "salary",
+    "location",
+    "remote",
+    "hiring",
+    "position",
+    "career",
+    "job",
+)
+GENERIC_MARKERS = (
+    "search",
+    "jobs",
+    "careers",
+    "opportunities",
+    "openings",
+    "all-jobs",
+)
+LOGIN_HOST_MARKERS = ("login", "signin", "auth", "accounts", "sso")
+LOGIN_PATH_MARKERS = ("login", "signin", "sign-in", "auth", "sso", "verify")
+
+_JSONLD_SCRIPT = re.compile(
+    r"<script\b[^>]*\btype\s*=\s*[\"']application/ld\+json[\"'][^>]*>(.*?)</script>",
+    re.I | re.S,
+)
+
+
+class _VisibleText(HTMLParser):
+    """Collect rendered text only. Scripts, styles and comments are ignored."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() in {"script", "style", "noscript"}:
+            self._skip += 1
+
+    def handle_endtag(self, tag):
+        if tag.lower() in {"script", "style", "noscript"} and self._skip:
+            self._skip -= 1
+
+    def handle_data(self, data):
+        if not self._skip:
+            self.parts.append(data)
+
+    def text(self) -> str:
+        return "".join(self.parts)
+
+
+def visible_text(markup: str) -> str:
+    parser = _VisibleText()
+    try:
+        parser.feed(markup)
+        parser.close()
+    except Exception:
+        # Malformed HTML is untrusted data; fall back to a plain unescape.
+        return html.unescape(markup)
+    return parser.text()
+
+
+def _objects(value):
+    """Yield every dict in a JSON-LD payload, deterministically in document order."""
+    if isinstance(value, dict):
+        yield value
+        for item in value.values():
+            yield from _objects(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _objects(item)
+
+
+def jsonld_jobpostings(markup: str) -> list[dict]:
+    found: list[dict] = []
+    for match in _JSONLD_SCRIPT.finditer(markup):
+        try:
+            payload = json.loads(match.group(1))
+        except (ValueError, TypeError):
+            continue
+        for obj in _objects(payload):
+            types = obj.get("@type")
+            types = types if isinstance(types, list) else [types]
+            if any(isinstance(t, str) and t.lower() == "jobposting" for t in types):
+                found.append(obj)
+    return found
+
+
+def _segments(url: str) -> list[str]:
+    return [part for part in urlsplit(url).path.strip("/").split("/") if part]
+
+
+def _is_login_url(final_url: str) -> bool:
+    split = urlsplit(final_url)
+    host = (split.hostname or "").lower()
+    return any(marker in host for marker in LOGIN_HOST_MARKERS) or any(
+        marker in part.lower() for part in _segments(final_url) for marker in LOGIN_PATH_MARKERS
+    )
+
+
+def _is_generic_redirect(original: str, final: str) -> bool:
+    # The id is the last non-generic path segment of the submitted URL. If it
+    # survives the redirect, this is the same posting on another path or host.
+    generic_words = {"jobs", "job", "careers", "career", "p", "postings"}
+    original_ids = [
+        part for part in _segments(original) if part.lower() not in generic_words
+    ]
+    final_segments = [part.lower() for part in _segments(final)]
+    if original_ids and any(part.lower() in final_segments for part in original_ids):
+        return False
+    split = urlsplit(final)
+    haystack = f"{split.path} {split.query}".lower()
+    return any(marker in haystack for marker in GENERIC_MARKERS)
+
+
+def _result(
+    url: str,
+    status: str,
+    confidence: str,
+    method: str,
+    reason: str,
+    fetched,
+    **extra,
+) -> ListingResult:
+    return make_result(
+        url,
+        status,  # type: ignore[arg-type]
+        confidence,  # type: ignore[arg-type]
+        method,
+        reason,
+        http_status=fetched.status_code,
+        final_url=fetched.final_url,
+        **extra,
+    )
+
+
+async def check_page(url: str) -> ListingResult:
+    """Check one non-ATS URL. Unknown is used whenever proof is not possible."""
+    allowed, reason = await robots.is_allowed(url)
+    if not allowed:
+        return make_result(url, "unknown", "low", "page.robots", reason)
+
+    try:
+        fetched = await net.fetch(url)
+    except net.FetchError as exc:
+        return make_result(url, "unknown", "low", "page.fetch", exc.reason)
+
+    status_code = fetched.status_code
+    if status_code in {404, 410}:
+        return _result(url, "dead", "high", "page.http", f"http_{status_code}", fetched)
+    if status_code in {401, 403}:
+        return _result(url, "unknown", "low", "page.http", f"http_{status_code}", fetched)
+    if status_code == 429:
+        after = fetched.retry_after if fetched.retry_after is not None else 0
+        return _result(url, "unknown", "low", "page.http", f"rate_limited:{after}", fetched)
+    if 500 <= status_code <= 599:
+        return _result(url, "unknown", "low", "page.http", f"http_5xx:{status_code}", fetched)
+    if fetched.truncated:
+        return _result(url, "unknown", "low", "page.fetch", "response_too_large", fetched)
+    if status_code != 200:
+        if 300 <= status_code <= 399:
+            return _result(url, "unknown", "low", "page.http", "unexpected_redirect", fetched)
+        return _result(url, "unknown", "low", "page.http", f"http_{status_code}", fetched)
+
+    final_url = fetched.final_url
+    if _is_login_url(final_url):
+        return _result(url, "unknown", "low", "page.http", "login_redirect", fetched)
+    if fetched.redirected and _is_generic_redirect(url, final_url):
+        return _result(
+            url,
+            "redirected_generic",
+            "medium",
+            "page.redirect",
+            "redirected_to_generic",
+            fetched,
+        )
+
+    text = visible_text(fetched.text)
+    lowered = text.lower()
+    if any(marker in lowered for marker in CAPTCHA_MARKERS):
+        return _result(url, "unknown", "low", "page.text", "captcha", fetched)
+
+    postings = jsonld_jobpostings(fetched.text)
+    today = datetime.now(timezone.utc).date()
+    for posting in postings:
+        valid_through = posting.get("validThrough")
+        expired = timeutil.parse_date(valid_through if isinstance(valid_through, str) else None)
+        if expired and expired < today:
+            return _result(
+                url,
+                "closed",
+                "high",
+                "page.jsonld_jobposting",
+                "valid_through_past",
+                fetched,
+                valid_through=valid_through,
+            )
+
+    for pattern in CLOSED_PATTERNS:
+        match = pattern.search(text)
+        if match:
+            return _result(
+                url,
+                "closed",
+                "high",
+                "page.closed_text",
+                "closed_text",
+                fetched,
+                matched_phrase=match.group(0),
+            )
+
+    if any(marker in lowered for marker in LOGIN_MARKERS):
+        return _result(url, "unknown", "low", "page.text", "login_wall", fetched)
+    if "<noscript" in fetched.text.lower() or any(marker in lowered for marker in JS_MARKERS):
+        return _result(url, "unknown", "low", "page.text", "javascript_required", fetched)
+    # A real posting has more than a sentence of rendered text; a near-empty
+    # shell is a JavaScript-only page, not evidence of a live job.
+    if len(text.strip()) < 40:
+        return _result(url, "unknown", "low", "page.text", "near_empty_body", fetched)
+
+    posted_raw = postings[0].get("datePosted") if postings else None
+    posted_raw = posted_raw if isinstance(posted_raw, str) else None
+    posted = timeutil.parse_date(posted_raw)
+    valid_through = postings[0].get("validThrough") if postings else None
+    valid_through = valid_through if isinstance(valid_through, str) else None
+    dates = {
+        "date_posted": posted_raw,
+        "age_days": timeutil.age_days(posted, today),
+        "valid_through": valid_through,
+    }
+    if postings:
+        return _result(
+            url,
+            "live",
+            "high",
+            "page.jsonld_jobposting",
+            "jsonld_jobposting_valid",
+            fetched,
+            **dates,
+        )
+    if sum(1 for signal in JOB_SIGNALS if signal in lowered) >= 2:
+        return _result(url, "likely_live", "medium", "page.http_text", "job_like_content", fetched)
+    return _result(url, "unknown", "low", "page.text", "no_job_signals", fetched)
