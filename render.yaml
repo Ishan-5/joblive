@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: joblive
+    runtime: docker
+    plan: free
+    region: oregon
+    healthCheckPath: /v1/health
+    envVars:
+      # joblive is deployed behind Render's proxy: trust X-Forwarded-For there.
+      - key: TRUST_PROXY
+        value: "1"
+      # Optional static key. sync: false keeps the value out of git; set it in
+      # the Render dashboard. Leave unset only for a private demo deployment.
+      - key: JOBLIVE_API_KEY
+        sync: false
+      - key: RATE_LIMIT_PER_MIN
+        value: "30"
+      - key: RATE_LIMIT_PER_DAY
+        value: "500"
+      - key: PYTHONUNBUFFERED
+        value: "1"
