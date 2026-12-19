@@ -105,6 +105,40 @@ async def test_at_most_three_concurrent_fetches(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_time_budget_marks_unchecked_urls_unknown(monkeypatch):
+    from app.results import make_result
+
+    async def slow_page(url):
+        await asyncio.sleep(0.05)
+        return make_result(url, "live", "high", "fake", "fake_reason")
+
+    monkeypatch.setattr(page, "check_page", slow_page)
+    urls = [f"https://example.com/jobs/{i}" for i in range(6)]
+    response = await service.check_job_listings(urls, max_seconds=0.01)
+    assert [item.status for item in response.results] == ["unknown"] * 6
+    assert all(
+        item.evidence.reason == "time_budget_exceeded" for item in response.results
+    )
+    assert all(item.checked_at for item in response.results)
+    assert [item.url for item in response.results] == urls
+
+
+@pytest.mark.asyncio
+async def test_time_budget_allows_work_within_the_budget(monkeypatch):
+    from app.results import make_result
+
+    async def quick_page(url):
+        await asyncio.sleep(0)
+        return make_result(url, "live", "high", "fake", "fake_reason")
+
+    monkeypatch.setattr(page, "check_page", quick_page)
+    response = await service.check_job_listings(
+        ["https://example.com/jobs/1"], max_seconds=1
+    )
+    assert response.results[0].status == "live"
+
+
+@pytest.mark.asyncio
 async def test_normalisation_applies_before_a_check(monkeypatch):
     seen = []
 
