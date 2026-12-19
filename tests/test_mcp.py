@@ -33,11 +33,20 @@ def test_tool_description_contains_the_calling_rules():
     assert "checked at" in description
     assert "never 'verified'" in description
     assert "untrusted data" in description
+    assert "max_seconds" in description
+
+
+def test_tool_schema_exposes_max_seconds():
+    tool = mcp_server.mcp._tool_manager.list_tools()[0]
+    schema = tool.parameters
+    assert "max_seconds" in schema["properties"]
+    assert schema["properties"]["max_seconds"]["default"] == 20
+    assert schema["properties"]["max_seconds"]["maximum"] == 60
 
 
 @pytest.mark.asyncio
 async def test_tool_returns_the_same_response_as_rest(monkeypatch):
-    async def fake_check(urls):
+    async def fake_check(urls, max_seconds=20):
         return CheckResponse(
             results=[
                 make_result(url, "unknown", "low", "fake", "fake_reason")
@@ -53,6 +62,30 @@ async def test_tool_returns_the_same_response_as_rest(monkeypatch):
     assert payload["summary"]["unknown"] == 1
     assert payload["results"][0]["evidence"]["reason"] == "fake_reason"
     assert payload["results"][0]["untrusted_text"] is True
+
+
+@pytest.mark.asyncio
+async def test_tool_passes_max_seconds_to_the_shared_service(monkeypatch):
+    seen = {}
+
+    async def fake_check(urls, max_seconds=20):
+        seen["max_seconds"] = max_seconds
+        return CheckResponse(
+            results=[
+                make_result(url, "unknown", "low", "fake", "fake_reason")
+                for url in urls
+            ],
+            meta=CheckMeta(requested=len(urls)),
+        )
+
+    monkeypatch.setattr(mcp_server.service, "check_job_listings", fake_check)
+    payload = json.loads(
+        await mcp_server.check_job_listings(
+            ["https://example.com/jobs/1"], max_seconds=42
+        )
+    )
+    assert seen["max_seconds"] == 42
+    assert payload["summary"]["unknown"] == 1
 
 
 @pytest.mark.asyncio
