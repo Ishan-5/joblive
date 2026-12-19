@@ -1,5 +1,6 @@
 # joblive
 
+
 > Check whether job listings are still live: deterministic statuses, evidence, no LLM.
 
 ## What it is
