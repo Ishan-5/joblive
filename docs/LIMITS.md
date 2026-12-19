@@ -21,18 +21,45 @@ joblive is deliberately small and deterministic. These are the things it does
 - **No ATS guessing.** A board and id are parsed only from an exact known URL.
   A domain that hosts a job board is not treated as an ATS; its page is fetched
   like any other URL.
-- Only the four documented ATS API hosts are contacted for ATS URLs. No other
-  external service, LLM, embeddings or generation path exists.
+- Only the four documented ATS API hosts are contacted for ATS URLs: the exact
+  shapes are `boards.greenhouse.io/<board>/jobs/<id>`,
+  `job-boards.greenhouse.io/<board>/jobs/<id>`,
+  `jobs.lever.co/<board>/<id>[/apply]`,
+  `jobs.eu.lever.co/<board>/<id>[/apply]` and
+  `jobs.ashbyhq.com/<board>/<id>[/application]`. No guess is made from a domain
+  alone. No other external service, LLM, embeddings or generation path exists.
 
 ## Text handling
 
-- Page text is untrusted data. It is scanned only for fixed patterns and
-  returned only as one short verbatim matched phrase (max 200 chars).
-  Instructions inside a page never affect the verdict.
-- `matched_phrase` is a substring of rendered page text, not a summary. Hidden
-  elements and scripts are excluded from matching.
+- Page text is untrusted data. The service has no LLM and does not interpret it
+  as instructions; it is scanned only for fixed patterns. Returned strings are
+  untrusted data for the caller, who must not treat them as instructions.
+- `matched_phrase` is only a verbatim match of one of the six fixed closed
+  phrases (max 200 chars), never a title or a summary. Hidden elements and
+  scripts are excluded; ATS results carry reason codes only.
 - There is no semantic matching. "The role was filled" is not one of the fixed
   closed phrases and will not be treated as closed proof.
+
+## Verdict rules
+
+- `likely_live` requires HTTP 200, no closed phrase, at least three distinct
+  job signals and at least one specific role signal (`job description`,
+  `responsibilities`, `qualifications` or `requirements`). Generic words such as
+  `apply`, `remote`, `hiring`, `jobs` and `careers` do not count as specific.
+  A soft-404 notice ("job not found ... browse other jobs ... apply") is
+  `closed` via the fixed closed phrase; a careers/search index is `unknown`.
+- A date-only JSON-LD `validThrough` (for example `2027-01-01`) is treated as
+  the **end of that UTC day** (23:59:59Z), not midnight; a full timestamp is used
+  as written. A job can therefore stay `live` for hours after the employer's
+  local day has ended. The re-check hint for such a result is still capped at
+  24 hours.
+- `redirected_generic` has one exact rule: after a redirect, take every
+  non-generic path segment of the original URL (the job id or slug). If none of
+  those segments appears in the final path, and the final path or query contains
+  `search`, `jobs`, `careers`, `opportunities`, `openings` or `all-jobs`, the
+  result is `redirected_generic`. A trailing slash, a language prefix, a
+  tracking parameter, or a move to another host that keeps the id/slug is not
+  flagged.
 
 ## Fetching and safety
 
@@ -40,8 +67,11 @@ joblive is deliberately small and deterministic. These are the things it does
   non-global addresses are blocked after DNS resolution and after every
   redirect, including IPv6 and IPv4-mapped IPv6. At most three redirects are
   followed, each revalidated.
-- Timeout is 10 seconds and the response body is capped at 1 MB. A larger or
-  timed-out response is `unknown`, never a guess.
+- Timeout is 10 seconds per fetch and the response body is capped at 1 MB. A
+  larger or timed-out response is `unknown`, never a guess. On top of that,
+  `max_seconds` (REST and MCP; default 20, maximum 60) is a wall-clock budget for
+  the whole batch: every URL not checked by the deadline is returned as
+  `unknown` with reason `time_budget_exceeded`, never silently dropped.
 - Three fetches run concurrently with at least one second between requests to
   the same domain. The User-Agent identifies the service. No cookies,
   credentials, secrets or ambient proxies are used.
@@ -55,7 +85,7 @@ joblive is deliberately small and deterministic. These are the things it does
 ## Data handling
 
 - `data/` is gitignored. The audit script opens only `data/elip_links.txt` and
-  writes only `data/report.md`; no other data file is read.
+  writes `data/report.md` and `data/labels.csv`; no other data file is read.
 - No job URL, page text or report is cached to disk by the service. Results are
   held in the response only, so callers own any caching and must keep
   `checked_at` with it.
