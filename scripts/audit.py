@@ -3,13 +3,15 @@
     python scripts/audit.py data/elip_links.txt
 
 The input is one URL per line, optionally followed by ``,strong_fit``. Only that
-input file and the generated report are opened; nothing else under ``data/`` is
-read. The report is terminal output plus ``data/report.md`` by default.
+input file is read; outputs are ``data/report.md`` and ``data/labels.csv`` (with
+an empty ``my_label`` column for later human labelling).
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import csv
+import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +28,7 @@ from app.urls import InvalidURLError, source_domain  # noqa: E402
 
 DEFAULT_LINKS = ROOT / "data" / "elip_links.txt"
 DEFAULT_REPORT = ROOT / "data" / "report.md"
+DEFAULT_LABELS = ROOT / "data" / "labels.csv"
 BLOCKED_HINTS = (
     "captcha",
     "login_",
@@ -96,6 +99,21 @@ async def run_audit(
     return records
 
 
+PROVEN_LIVE = "proven_live"
+PROVEN_NOT_LIVE = "proven_not_live"
+UNPROVEN = "unproven"
+BUCKETS = (PROVEN_LIVE, PROVEN_NOT_LIVE, UNPROVEN)
+
+
+def bucket(status: str) -> str:
+    """Group a status into proof buckets. likely_live is unproven, never 'non-live'."""
+    if status == "live":
+        return PROVEN_LIVE
+    if status in {"closed", "dead", "redirected_generic"}:
+        return PROVEN_NOT_LIVE
+    return UNPROVEN
+
+
 def _percent(count: int, total: int) -> str:
     return f"{(100.0 * count / total):.1f}%" if total else "0.0%"
 
@@ -109,8 +127,28 @@ def _domain(url: str, result: ListingResult) -> str:
         return "invalid"
 
 
-def _one_line(value: str) -> str:
+def _one_line(value: str | None) -> str:
+    if not value:
+        return ""
     return " ".join(value.split())[:200].replace("|", "\\|")
+
+
+def _method_bucket(result: ListingResult) -> str:
+    if result.status == "unknown":
+        return "unknown"
+    if result.method.startswith("ats."):
+        return "ats api"
+    if result.method == "page.jsonld_jobposting":
+        return "jsonld"
+    return "page heuristic"
+
+
+def _has_salary(result: ListingResult) -> bool:
+    meta = result.evidence.job_metadata
+    if not meta or not meta.base_salary:
+        return False
+    s = meta.base_salary
+    return bool(s.currency or s.min or s.max or s.unit)
 
 
 def build_report(records: list[tuple[Link, ListingResult]]) -> str:
@@ -130,8 +168,8 @@ def build_report(records: list[tuple[Link, ListingResult]]) -> str:
         "",
         "## By domain",
         "",
-        "| Domain | Checked | Live | Likely live | Closed or dead | Redirected | Unknown |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "| Domain | Checked | Live | Likely live | Closed or dead | Redirected | Unknown | Unknown rate |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for domain, results in domains.items():
         counts = {
@@ -143,13 +181,11 @@ def build_report(records: list[tuple[Link, ListingResult]]) -> str:
         }
         lines.append(
             f"| {domain} | {len(results)} | {counts['live']} | {counts['likely_live']} "
-            f"| {counts['negative']} | {counts['redirected']} | {counts['unknown']} |"
+            f"| {counts['negative']} | {counts['redirected']} | {counts['unknown']} | "
+            f"{counts['unknown']}/{len(results)} ({_percent(counts['unknown'], len(results))}) |"
         )
 
     strong = [r for link, r in records if link.strong_fit]
-    strong_not_good = [
-        r for r in strong if r.status not in {"live", "likely_live"}
-    ]
     unknown = [r for _, r in records if r.status == "unknown"]
     blocked = [
         r
@@ -162,8 +198,22 @@ def build_report(records: list[tuple[Link, ListingResult]]) -> str:
         "",
         "## Coverage and honesty",
         "",
-        f"Strong-fit links that are not live or likely_live: "
-        f"{len(strong_not_good)} of {len(strong)} ({_percent(len(strong_not_good), len(strong))})",
+        f"Proven live (live): {sum(bucket(r.status) == PROVEN_LIVE for _, r in records)} "
+        f"of {total} ({_percent(sum(bucket(r.status) == PROVEN_LIVE for _, r in records), total)})",
+        f"Proven not live (closed + dead + redirected_generic): "
+        f"{sum(bucket(r.status) == PROVEN_NOT_LIVE for _, r in records)} of {total} "
+        f"({_percent(sum(bucket(r.status) == PROVEN_NOT_LIVE for _, r in records), total)})",
+        f"Unproven (likely_live + unknown): "
+        f"{sum(bucket(r.status) == UNPROVEN for _, r in records)} of {total} "
+        f"({_percent(sum(bucket(r.status) == UNPROVEN for _, r in records), total)})",
+        "",
+        "Strong-fit links by bucket:",
+    ]
+    for name in BUCKETS:
+        count = sum(bucket(r.status) == name for r in strong)
+        lines.append(f"- {name}: {count} of {len(strong)} ({_percent(count, len(strong))})")
+    lines += [
+        "",
         f"Unknown results: {len(unknown)} of {total} ({_percent(len(unknown), total)})",
         f"Blocked/unavailable results: {len(blocked)} of {total} ({_percent(len(blocked), total)})",
         f"Unknown/blocked rate: {len(unknown_or_blocked)} of {total} "
@@ -177,11 +227,24 @@ def build_report(records: list[tuple[Link, ListingResult]]) -> str:
     if stamps:
         lines += ["", f"Checked at (UTC): {stamps[0]} to {stamps[-1]}"]
 
-    lines += ["", "## Non-live URLs and their evidence", ""]
-    non_live = [(link, r) for link, r in records if r.status != "live"]
-    if not non_live:
+    lines += ["", "## Coverage by method", ""]
+    lines += ["| Method | Count | Share |", "|---|---:|---:|"]
+    for name in ("ats api", "jsonld", "page heuristic", "unknown"):
+        count = sum(_method_bucket(r) == name for _, r in records)
+        lines.append(f"| {name} | {count} | {_percent(count, total)} |")
+
+    salary = sum(1 for _, r in records if _has_salary(r))
+    lines += [
+        "",
+        f"Pages with JSON-LD salary: {salary} of {total} ({_percent(salary, total)})",
+        "",
+        "## Unproven and proven-not-live URLs and their evidence",
+        "",
+    ]
+    needs_review = [(link, r) for link, r in records if bucket(r.status) != PROVEN_LIVE]
+    if not needs_review:
         lines.append("None.")
-    for link, result in non_live:
+    for link, result in needs_review:
         evidence = result.evidence
         lines += [
             f"- `{_one_line(link.url)}`",
@@ -194,10 +257,33 @@ def build_report(records: list[tuple[Link, ListingResult]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _save_json(path: Path, records: list[tuple[Link, ListingResult]]) -> None:
+    payload = [
+        {
+            "url": link.url,
+            "strong_fit": link.strong_fit,
+            "status": result.status,
+            "reason": result.evidence.reason,
+            "checked_at": result.checked_at,
+        }
+        for link, result in records
+    ]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _load_json(path: Path) -> dict[str, str]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return {row["url"]: row["status"] for row in data if isinstance(row, dict) and "url" in row}
+
+
 def main(argv: list[str] | None = None, *, checker=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("links", nargs="?", default=str(DEFAULT_LINKS))
     parser.add_argument("--report", default=str(DEFAULT_REPORT))
+    parser.add_argument("--labels", default=str(DEFAULT_LABELS))
+    parser.add_argument("--save-json", default="")
+    parser.add_argument("--prev-json", default="")
     args = parser.parse_args(argv)
 
     links_path = Path(args.links)
@@ -208,9 +294,36 @@ def main(argv: list[str] | None = None, *, checker=None) -> int:
     records = asyncio.run(run_audit(links, checker=checker))
     report = build_report(records)
 
+    if args.prev_json:
+        prev = _load_json(Path(args.prev_json))
+        newly_closed = [
+            (link, result)
+            for link, result in records
+            if prev.get(link.url) not in (None, "closed", "dead", "redirected_generic")
+            and result.status in {"closed", "dead", "redirected_generic"}
+        ]
+        lines = ["", "## Newly closed since previous run", ""]
+        if not newly_closed:
+            lines.append("None.")
+        else:
+            for link, result in newly_closed:
+                lines.append(
+                    f"- `{_one_line(link.url)}`: {prev.get(link.url, 'missing')} -> `{result.status}` ({_one_line(result.evidence.reason)})"
+                )
+        report = report + "\n".join(lines) + "\n"
+
     report_path = Path(args.report)
+    labels_path = Path(args.labels)
     report_path.parent.mkdir(parents=True, exist_ok=True)
+    labels_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(report, encoding="utf-8")
+    with labels_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, lineterminator="\n")
+        writer.writerow(["url", "status", "reason", "my_label"])
+        for link, result in records:
+            writer.writerow([link.url, result.status, result.evidence.reason, ""])
+    if args.save_json:
+        _save_json(Path(args.save_json), records)
     print(report)
     return 0
 
