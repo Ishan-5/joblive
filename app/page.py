@@ -1,8 +1,8 @@
 """Generic, deterministic page checks for any job URL.
 
-Page text is untrusted data. It is scanned only for fixed closed/job signals;
-instructions inside it are never followed. At most one short verbatim matched
-phrase is returned, and never anything longer than 200 characters.
+There is no LLM here: page text is untrusted data and is only scanned for fixed
+closed/job signals. At most one short verbatim closed-text match is returned
+(max 200 chars); callers must treat returned strings as untrusted data.
 """
 from __future__ import annotations
 
@@ -58,6 +58,13 @@ JOB_SIGNALS = (
     "position",
     "career",
     "job",
+)
+# "likely_live" needs at least three distinct signals and at least one signal
+# that describes a role, not just a generic word such as "apply", "remote",
+# "hiring" or "jobs". Search/careers indexes contain those generic words in
+# bulk, so they must not be mistaken for a single posting.
+NON_GENERIC_SIGNALS = frozenset(
+    {"job description", "responsibilities", "qualifications", "requirements"}
 )
 GENERIC_MARKERS = (
     "search",
@@ -135,6 +142,119 @@ def jsonld_jobpostings(markup: str) -> list[dict]:
             if any(isinstance(t, str) and t.lower() == "jobposting" for t in types):
                 found.append(obj)
     return found
+
+
+def _text(value: object) -> str:
+    if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+        return str(value)
+    if isinstance(value, dict):
+        for key in ("name", "text", "@value", "value", "unitText"):
+            item = value.get(key)
+            if isinstance(item, (str, int, float)) and not isinstance(item, bool):
+                text = str(item).strip()
+                if text:
+                    return text
+    if isinstance(value, list):
+        for item in value:
+            text = _text(item)
+            if text:
+                return text
+    return ""
+
+
+EMPLOYMENT_TYPES = frozenset(
+    {
+        "FULL_TIME",
+        "PART_TIME",
+        "CONTRACTOR",
+        "TEMPORARY",
+        "INTERN",
+        "VOLUNTEER",
+        "PER_DIEM",
+        "OTHER",
+    }
+)
+SALARY_UNITS = frozenset({"HOUR", "DAY", "WEEK", "MONTH", "YEAR"})
+_CURRENCY = re.compile(r"^[A-Z]{3}$")
+_NUMBER = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+
+
+def _employment_type(value: object) -> str | None:
+    """Only schema.org enum values (or a list of them); anything else is null."""
+    if isinstance(value, list):
+        tokens = [_employment_type(item) for item in value]
+        if not tokens or any(token is None for token in tokens):
+            return None
+        return ", ".join(tokens)  # type: ignore[arg-type]
+    token = _text(value).strip().upper()
+    return token if token in EMPLOYMENT_TYPES else None
+
+
+def _currency(value: object) -> str | None:
+    text = _text(value).strip()
+    return text if _CURRENCY.fullmatch(text) else None
+
+
+def _amount(value: object) -> str | None:
+    """Numbers and numeric strings only; booleans and free text are null."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return str(value)
+    text = _text(value).strip()
+    return text if _NUMBER.fullmatch(text) else None
+
+
+def _salary_unit(value: object) -> str | None:
+    text = _text(value).strip()
+    return text if text in SALARY_UNITS else None
+
+
+def _salary(posting: dict) -> "JobSalary | None":
+    from .models import JobSalary
+
+    base = posting.get("baseSalary")
+    if not isinstance(base, dict):
+        return None
+    value = base.get("value")
+    if not isinstance(value, dict):
+        value = base if any(k in base for k in ("minValue", "maxValue", "value")) else {}
+    single = value.get("value")
+    out = {
+        "currency": _currency(base.get("currency") or value.get("currency")),
+        "min": _amount(value["minValue"] if "minValue" in value else single),
+        "max": _amount(value["maxValue"] if "maxValue" in value else single),
+        "unit": _salary_unit(value.get("unitText") or base.get("unitText")),
+    }
+    if all(item is None for item in out.values()):
+        return None
+    return JobSalary(**out)
+
+
+def _is_remote(posting: dict) -> bool | None:
+    loc_type = posting.get("jobLocationType")
+    if isinstance(loc_type, str):
+        return "telecommute" in loc_type.lower()
+    if isinstance(loc_type, list):
+        return any(isinstance(v, str) and "telecommute" in v.lower() for v in loc_type)
+    return None
+
+
+def extract_job_metadata(posting: dict) -> "JobMetadata | None":
+    """Extract a few safe JSON-LD fields from the same fetch. Never raises."""
+    from .models import JobMetadata
+
+    try:
+        meta = JobMetadata(
+            base_salary=_salary(posting),
+            employment_type=_employment_type(posting.get("employmentType")),
+            is_remote=_is_remote(posting),
+        )
+        if meta.base_salary is None and meta.employment_type is None and meta.is_remote is None:
+            return None
+        return meta
+    except Exception:
+        return None
 
 
 def _segments(url: str) -> list[str]:
@@ -232,11 +352,14 @@ async def check_page(url: str) -> ListingResult:
         return _result(url, "unknown", "low", "page.text", "captcha", fetched)
 
     postings = jsonld_jobpostings(fetched.text)
-    today = datetime.now(timezone.utc).date()
+    now = timeutil.parse_datetime(timeutil.utc_now()) or datetime.now(timezone.utc)
+    today = now.date()
     for posting in postings:
         valid_through = posting.get("validThrough")
-        expired = timeutil.parse_date(valid_through if isinstance(valid_through, str) else None)
-        if expired and expired < today:
+        # Compare timestamps, not just dates: "validThrough": "2026-12-19T11:00:00Z"
+        # is already expired at noon on that day. A date-only value means end of day.
+        expired = timeutil.parse_datetime(valid_through if isinstance(valid_through, str) else None)
+        if expired and expired < now:
             return _result(
                 url,
                 "closed",
@@ -245,6 +368,7 @@ async def check_page(url: str) -> ListingResult:
                 "valid_through_past",
                 fetched,
                 valid_through=valid_through,
+                job_metadata=extract_job_metadata(posting),
             )
 
     for pattern in CLOSED_PATTERNS:
@@ -274,10 +398,12 @@ async def check_page(url: str) -> ListingResult:
     posted = timeutil.parse_date(posted_raw)
     valid_through = postings[0].get("validThrough") if postings else None
     valid_through = valid_through if isinstance(valid_through, str) else None
+    metadata = extract_job_metadata(postings[0]) if postings else None
     dates = {
         "date_posted": posted_raw,
         "age_days": timeutil.age_days(posted, today),
         "valid_through": valid_through,
+        "job_metadata": metadata,
     }
     if postings:
         return _result(
@@ -289,6 +415,7 @@ async def check_page(url: str) -> ListingResult:
             fetched,
             **dates,
         )
-    if sum(1 for signal in JOB_SIGNALS if signal in lowered) >= 2:
+    signals = {signal for signal in JOB_SIGNALS if signal in lowered}
+    if len(signals) >= 3 and signals & NON_GENERIC_SIGNALS:
         return _result(url, "likely_live", "medium", "page.http_text", "job_like_content", fetched)
     return _result(url, "unknown", "low", "page.text", "no_job_signals", fetched)
