@@ -4,6 +4,7 @@ from __future__ import annotations
 import pytest
 
 from app import page
+from app.recheck import recheck_hint
 
 JOB_HTML = (
     "<html><body><h1>Platform Engineer</h1>"
@@ -19,6 +20,67 @@ def jsonld(extra: str = "") -> str:
         f'"validThrough":"2027-01-01"{extra}}}'
     )
     return f'<html><body><script type="application/ld+json">{payload}</script>{JOB_HTML}</body></html>'
+
+
+@pytest.mark.asyncio
+async def test_jsonld_jobposting_is_live_with_dates_age_and_metadata(mock_http):
+    html = (
+        '<html><body><script type="application/ld+json">{'
+        '"@context":"https://schema.org","@type":"JobPosting",'
+        '"title":"Platform Engineer","datePosted":"2026-12-01",'
+        '"validThrough":"2027-01-01",'
+        '"employmentType":"FULL_TIME","jobLocationType":"TELECOMMUTE",'
+        '"baseSalary":{"currency":"USD","value":{"minValue":100000,"maxValue":150000,"unitText":"YEAR"}}'
+        "}</script>" + JOB_HTML + "</body></html>"
+    )
+    mock_http.add("https://example.com/jobs/1", text=html)
+    result = await page.check_page("https://example.com/jobs/1")
+    assert result.status == "live"
+    meta = result.evidence.job_metadata
+    assert meta is not None
+    assert meta.employment_type == "FULL_TIME"
+    assert meta.is_remote is True
+    assert meta.base_salary is not None
+    assert meta.base_salary.currency == "USD"
+    assert meta.base_salary.min == "100000"
+    assert meta.base_salary.max == "150000"
+    assert meta.base_salary.unit == "YEAR"
+
+
+@pytest.mark.asyncio
+async def test_malformed_and_oversized_jsonld_never_fails_check(mock_http):
+    huge = "X" * 500
+    markup = (
+        '<html><body><script type="application/ld+json">{not json}</script>'
+        '<script type="application/ld+json">'
+        '{"@type":"JobPosting","validThrough":"2027-01-01",'
+        f'"employmentType":"{huge}",'
+        '"baseSalary":{"currency":"USD","value":{"minValue":10,"maxValue":20,"unitText":"YEAR"}},'
+        '"jobLocationType":"TELECOMMUTE"}'
+        "</script>" + JOB_HTML + "</body></html>"
+    )
+    mock_http.add("https://example.com/jobs/1", text=markup)
+    result = await page.check_page("https://example.com/jobs/1")
+    assert result.status == "live"
+    assert result.evidence.reason == "jsonld_jobposting_valid"
+    assert result.evidence.job_metadata is not None
+    assert result.evidence.job_metadata.employment_type is None
+    assert result.evidence.job_metadata.base_salary is not None
+    assert result.evidence.job_metadata.base_salary.currency == "USD"
+    assert result.evidence.job_metadata.is_remote is True
+
+
+@pytest.mark.asyncio
+async def test_malformed_only_jsonld_falls_through_without_failing(mock_http):
+    markup = (
+        '<html><body><script type="application/ld+json">{not json</script>'
+        + JOB_HTML
+        + "</body></html>"
+    )
+    mock_http.add("https://example.com/jobs/1", text=markup)
+    result = await page.check_page("https://example.com/jobs/1")
+    assert result.status == "likely_live"
+    assert result.evidence.job_metadata is None
 
 
 @pytest.mark.asyncio
@@ -47,6 +109,17 @@ async def test_expired_jsonld_is_closed(mock_http):
 
 
 @pytest.mark.asyncio
+async def test_past_datetime_valid_through_is_closed_not_live(mock_http):
+    html = jsonld().replace('"2027-01-01"', '"2026-12-19T11:00:00Z"')
+    mock_http.add("https://example.com/jobs/1", text=html)
+    result = await page.check_page("https://example.com/jobs/1")
+    assert result.status == "closed"
+    assert result.evidence.reason == "valid_through_past"
+    hint = recheck_hint(result)
+    assert (hint.after_seconds, hint.reason) == (7 * 86400, "closed_recheck_7d")
+
+
+@pytest.mark.asyncio
 async def test_job_like_page_without_proof_is_likely_live(mock_http):
     mock_http.add("https://example.com/jobs/1", text=JOB_HTML)
     result = await page.check_page("https://example.com/jobs/1")
@@ -54,6 +127,53 @@ async def test_job_like_page_without_proof_is_likely_live(mock_http):
     assert result.confidence == "medium"
     assert result.method == "page.http_text"
     assert result.evidence.reason == "job_like_content"
+
+
+@pytest.mark.asyncio
+async def test_soft_404_listing_page_is_not_likely_live(mock_http):
+    mock_http.add(
+        "https://example.com/jobs/gone",
+        text=(
+            "<html><body><h1>Job not found - browse other jobs</h1>"
+            "<p>Apply for open positions. Search careers. Location remote. "
+            "Responsibilities and qualifications for related roles are listed "
+            "on our careers page. Job description and salary for other jobs.</p>"
+            "</body></html>"
+        ),
+    )
+    result = await page.check_page("https://example.com/jobs/gone")
+    assert result.status == "closed"
+    assert result.evidence.reason == "closed_text"
+
+
+@pytest.mark.asyncio
+async def test_careers_index_with_generic_signals_is_not_likely_live(mock_http):
+    mock_http.add(
+        "https://example.com/careers",
+        text=(
+            "<html><body><h1>Careers</h1>"
+            "<p>Apply now. Remote. Hiring. Browse all jobs and openings.</p>"
+            "</body></html>"
+        ),
+    )
+    result = await page.check_page("https://example.com/careers")
+    assert result.status == "unknown"
+    assert result.evidence.reason == "no_job_signals"
+
+
+@pytest.mark.asyncio
+async def test_three_generic_signals_without_a_specific_one_is_not_likely_live(mock_http):
+    mock_http.add(
+        "https://example.com/jobs/2",
+        text=(
+            "<html><body><h1>Jobs</h1>"
+            "<p>Apply now. Remote job. We are hiring. Browse careers and "
+            "openings.</p></body></html>"
+        ),
+    )
+    result = await page.check_page("https://example.com/jobs/2")
+    assert result.status == "unknown"
+    assert result.evidence.reason == "no_job_signals"
 
 
 @pytest.mark.asyncio
@@ -126,6 +246,52 @@ async def test_redirect_that_keeps_the_job_id_is_not_generic(mock_http):
     mock_http.add("https://jobs.example.com/jobs/123", text=JOB_HTML)
     result = await page.check_page("https://example.com/jobs/123")
     assert result.status == "likely_live"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source,target",
+    [
+        (
+            "https://example.com/jobs/platform-engineer",
+            "https://example.com/en/jobs/platform-engineer",
+        ),
+        ("https://example.com/jobs/123/", "https://example.com/jobs/123"),
+        (
+            "https://example.com/jobs/platform-engineer",
+            "https://example.com/careers/jobs/platform-engineer",
+        ),
+        (
+            "https://example.com/jobs/123",
+            "https://example.com/jobs/123?utm_source=newsletter",
+        ),
+    ],
+)
+async def test_safe_redirects_are_not_flagged_as_generic(mock_http, source, target):
+    mock_http.add(source, status=302, headers={"location": target})
+    mock_http.add(target, text=JOB_HTML)
+    result = await page.check_page(source)
+    assert result.status == "likely_live"
+    assert result.evidence.reason == "job_like_content"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "target",
+    [
+        "https://example.com/jobs",
+        "https://example.com/careers",
+        "https://example.com/search?q=engineer",
+    ],
+)
+async def test_redirects_to_indexes_are_generic(mock_http, target):
+    mock_http.add(
+        "https://example.com/jobs/123", status=302, headers={"location": target}
+    )
+    mock_http.add(target, text=JOB_HTML)
+    result = await page.check_page("https://example.com/jobs/123")
+    assert result.status == "redirected_generic"
+    assert result.evidence.reason == "redirected_to_generic"
 
 
 @pytest.mark.asyncio
