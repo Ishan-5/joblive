@@ -27,6 +27,18 @@ def test_parse_ats_accepts_only_exact_known_url_shapes():
             "987",
             "https://api.lever.co/v0/postings/acme/987",
         ),
+        "https://jobs.lever.co/acme/987/apply": (
+            "lever",
+            "acme",
+            "987",
+            "https://api.lever.co/v0/postings/acme/987",
+        ),
+        "https://jobs.eu.lever.co/acme/987/apply": (
+            "lever_eu",
+            "acme",
+            "987",
+            "https://api.eu.lever.co/v0/postings/acme/987",
+        ),
         "https://jobs.eu.lever.co/acme/987": (
             "lever_eu",
             "acme",
@@ -34,6 +46,12 @@ def test_parse_ats_accepts_only_exact_known_url_shapes():
             "https://api.eu.lever.co/v0/postings/acme/987",
         ),
         "https://jobs.ashbyhq.com/acme/abc-123": (
+            "ashby",
+            "acme",
+            "abc-123",
+            "https://api.ashbyhq.com/posting-api/job-board/acme",
+        ),
+        "https://jobs.ashbyhq.com/acme/abc-123/application": (
             "ashby",
             "acme",
             "abc-123",
@@ -75,7 +93,7 @@ async def test_greenhouse_200_is_live_from_api_only(mock_http):
     assert result.confidence == "high"
     assert result.method == "ats.greenhouse"
     assert result.evidence.http_status == 200
-    assert result.evidence.matched_phrase == "Platform Engineer"
+    assert result.evidence.matched_phrase == ""
     assert result.evidence.reason == "greenhouse_api_200"
     assert result.source_domain == "boards.greenhouse.io"
     assert result.checked_at == "2026-12-19T12:00:00Z"
@@ -106,7 +124,7 @@ async def test_lever_200_is_live(mock_http):
     result = await ats.check_ats(ats.parse_ats("https://jobs.lever.co/acme/987"))
     assert result.status == "live"
     assert result.method == "ats.lever"
-    assert result.evidence.matched_phrase == "Data Engineer"
+    assert result.evidence.matched_phrase == ""
     assert mock_http.hosts() == ["api.lever.co"]
 
 
@@ -132,7 +150,7 @@ async def test_ashby_id_present_is_live(mock_http):
     assert result.status == "live"
     assert result.method == "ats.ashby"
     assert result.evidence.reason == "ashby_id_present"
-    assert result.evidence.matched_phrase == "Designer"
+    assert result.evidence.matched_phrase == ""
 
 
 @pytest.mark.asyncio
