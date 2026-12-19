@@ -1,0 +1,7 @@
+url,status,reason,my_label
+https://a.example/jobs/1,live,greenhouse_api_200,live
+https://b.example/jobs/2,live,jsonld_jobposting_valid,closed
+https://c.example/jobs/3,likely_live,job_like_content,live
+https://d.example/jobs/4,likely_live,job_like_content,closed
+https://e.example/jobs/5,closed,ats_404,closed
+https://f.example/jobs/6,unknown,captcha,unknown
