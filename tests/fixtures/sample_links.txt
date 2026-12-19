@@ -1,0 +1,6 @@
+# Synthetic fixtures only - no real job links.
+https://boards.greenhouse.io/acme/jobs/9,strong_fit
+https://jobs.ashbyhq.com/acme/a-1,strong_fit
+https://example.com/jobs/platform-engineer,strong_fit
+https://example.com/jobs/closed-1
+https://example.com/jobs/captcha-wall
