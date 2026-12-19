@@ -62,6 +62,8 @@ def parse_ats(url: str) -> ATSRef | None:
             normalised,
         )
     if host in {"jobs.lever.co", "jobs.eu.lever.co"}:
+        if len(parts) == 3 and parts[2] == "apply":
+            parts = parts[:2]
         if len(parts) != 2:
             return None
         board, job_id = parts
@@ -76,6 +78,8 @@ def parse_ats(url: str) -> ATSRef | None:
             normalised,
         )
     if host == "jobs.ashbyhq.com":
+        if len(parts) == 3 and parts[2] == "application":
+            parts = parts[:2]
         if len(parts) != 2:
             return None
         board, job_id = parts
@@ -90,32 +94,16 @@ def parse_ats(url: str) -> ATSRef | None:
     return None
 
 
-def _title(payload: Any) -> str:
-    if not isinstance(payload, dict):
-        return ""
-    for key in ("title", "text", "name"):
-        value = payload.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()[:200]
-    return ""
-
-
-def _has_ashby_id(payload: Any, job_id: str) -> tuple[bool, str]:
-    """Find an id in the board payload without evaluating any of its text."""
+def _has_ashby_id(payload: Any, job_id: str) -> bool:
+    """Find an id in the board payload without reading or echoing any text."""
     if isinstance(payload, dict):
         for key in ("id", "jobId", "job_id"):
             if str(payload.get(key, "")).strip() == job_id:
-                return True, _title(payload)
-        for value in payload.values():
-            found, title = _has_ashby_id(value, job_id)
-            if found:
-                return True, title
-    elif isinstance(payload, list):
-        for value in payload:
-            found, title = _has_ashby_id(value, job_id)
-            if found:
-                return True, title
-    return False, ""
+                return True
+        return any(_has_ashby_id(value, job_id) for value in payload.values())
+    if isinstance(payload, list):
+        return any(_has_ashby_id(value, job_id) for value in payload)
+    return False
 
 
 def _result(
@@ -126,7 +114,6 @@ def _result(
     *,
     http_status: int | None = None,
     final_url: str = "",
-    phrase: str = "",
 ) -> ListingResult:
     return make_result(
         ref.source_url,
@@ -136,7 +123,6 @@ def _result(
         reason,
         http_status=http_status,
         final_url=final_url,
-        matched_phrase=phrase,
     )
 
 
@@ -212,7 +198,7 @@ async def check_ats(ref: ATSRef) -> ListingResult:
             final_url=fetched.final_url,
         )
     if ref.kind == "ashby":
-        found, phrase = _has_ashby_id(payload, ref.id)
+        found = _has_ashby_id(payload, ref.id)
         return _result(
             ref,
             "live" if found else "closed",
@@ -220,7 +206,6 @@ async def check_ats(ref: ATSRef) -> ListingResult:
             "ashby_id_present" if found else "ashby_id_absent",
             http_status=code,
             final_url=fetched.final_url,
-            phrase=phrase,
         )
     if not isinstance(payload, dict):
         return _result(
@@ -238,5 +223,4 @@ async def check_ats(ref: ATSRef) -> ListingResult:
         f"{ref.kind}_api_200",
         http_status=code,
         final_url=fetched.final_url,
-        phrase=_title(payload),
     )
